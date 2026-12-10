@@ -130,7 +130,7 @@ python asm_sig_block.py -H HOST -u USER [options]
 | `--backup-dir DIR` | Export each policy (XML) into `DIR` before its first change. A policy whose export fails is not changed |
 | `--report FILE.csv` | Write one CSV row per policy and signature |
 | `--timing-report FILE.csv` | Write one CSV row per policy with the time spent in each phase (see [Timing](#timing)) |
-| `--slowest N` | How many of the slowest policies to list at the end. Default 10, `0` = none |
+| `--slowest N\|all` | How many of the slowest policies to list at the end. Default 10, `0` = none, `all` = every policy, slowest first |
 | `--verify` | Check the management certificate against the system CA store |
 | `--ca-bundle PATH` | Check the management certificate against this CA bundle |
 | `--retries N` | Retries for GET requests and login on connection errors / HTTP 5xx. Default 3 |
@@ -156,7 +156,7 @@ python asm_sig_block.py -H bigip.example.com -u admin --sigs 200001475,200000098
 
 # 5. Find out which policies are slow to apply
 python asm_sig_block.py -H bigip.example.com -u admin --sig-file sigs.txt \
-    --report run.csv --timing-report timing.csv --slowest 20
+    --report run.csv --timing-report timing.csv --slowest all
 ```
 
 To avoid typing the password, set `F5_PASSWORD` for the current shell only
@@ -232,7 +232,7 @@ A dry run. The policy and signature names are examples only.
 
 === Timing ===
   total run time : 1.3s for 2 policies
-  Slowest policies (top 2):
+  Slowest policies (all 2):
     policy                  total     apply  changed  result
     /Common/app2_policy      0.7s      0.0s        0  dry_run
     /Common/app1_policy      0.6s      0.0s        0  dry_run

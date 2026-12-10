@@ -582,8 +582,18 @@ def format_timing(t: PolicyTiming) -> str:
     )
 
 
-def print_timing(timings: List[PolicyTiming], top_n: int, run_seconds: float) -> None:
-    """Print the run time, apply-time totals and the slowest policies."""
+def slowest_count(value: str) -> Optional[int]:
+    """argparse type for --slowest: a whole number, or 'all' (returned as None)."""
+    if value.strip().lower() == "all":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number or 'all', got {value!r}") from None
+
+
+def print_timing(timings: List[PolicyTiming], top_n: Optional[int], run_seconds: float) -> None:
+    """Print the run time, apply-time totals and the slowest policies (top_n=None: all)."""
     print("=== Timing ===")
     print(f"  total run time : {run_seconds:.1f}s for {len(timings)} policies")
     applied = [t for t in timings if t.apply_result in APPLY_RESULTS.values()]
@@ -594,10 +604,11 @@ def print_timing(timings: List[PolicyTiming], top_n: int, run_seconds: float) ->
             f"average {apply_total / len(applied):.1f}s, "
             f"longest {max(t.apply_s for t in applied):.1f}s"
         )
-    if top_n > 0 and timings:
+    if (top_n is None or top_n > 0) and timings:
         slowest = sorted(timings, key=lambda t: t.total_s, reverse=True)[:top_n]
         width = min(max(len(t.policy) for t in slowest), 60)
-        print(f"  Slowest policies (top {len(slowest)}):")
+        scope = f"all {len(slowest)}" if len(slowest) == len(timings) else f"top {len(slowest)}"
+        print(f"  Slowest policies ({scope}):")
         print(f"    {'policy':{width}}  {'total':>8}  {'apply':>8}  {'changed':>7}  result")
         for t in slowest:
             print(
@@ -980,10 +991,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--slowest",
-        type=int,
+        type=slowest_count,
         default=10,
-        metavar="N",
-        help="How many of the slowest policies to list at the end (default: 10, 0 = none)",
+        metavar="N|all",
+        help="How many of the slowest policies to list at the end "
+        "(default: 10, 0 = none, 'all' = every policy)",
     )
     ap.add_argument("--no-apply", action="store_true", help="Modify but don't apply policies")
     ap.add_argument(
@@ -1018,7 +1030,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.apply_timeout <= 0:
         out.error("[!] --apply-timeout must be more than 0")
         return EXIT_USAGE
-    if args.slowest < 0:
+    if args.slowest is not None and args.slowest < 0:
         out.error("[!] --slowest must be 0 or more")
         return EXIT_USAGE
     sig_ids = parse_sig_ids(args.sigs, args.sig_file)
