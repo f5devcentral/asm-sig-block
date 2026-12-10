@@ -129,6 +129,8 @@ python asm_sig_block.py -H HOST -u USER [options]
 | `--apply-timeout SECONDS` | How long to wait for each apply (and export) task. Default 300 |
 | `--backup-dir DIR` | Export each policy (XML) into `DIR` before its first change. A policy whose export fails is not changed |
 | `--report FILE.csv` | Write one CSV row per policy and signature |
+| `--timing-report FILE.csv` | Write one CSV row per policy with the time spent in each phase (see [Timing](#timing)) |
+| `--slowest N` | How many of the slowest policies to list at the end. Default 10, `0` = none |
 | `--verify` | Check the management certificate against the system CA store |
 | `--ca-bundle PATH` | Check the management certificate against this CA bundle |
 | `--retries N` | Retries for GET requests and login on connection errors / HTTP 5xx. Default 3 |
@@ -151,6 +153,10 @@ python asm_sig_block.py -H bigip.example.com -u admin --sig-file sigs.txt --no-a
 # 4. Full run, keeping staging as-is
 python asm_sig_block.py -H bigip.example.com -u admin --sigs 200001475,200000098 \
     --keep-staging --backup-dir backups --report full-run.csv
+
+# 5. Find out which policies are slow to apply
+python asm_sig_block.py -H bigip.example.com -u admin --sig-file sigs.txt \
+    --report run.csv --timing-report timing.csv --slowest 20
 ```
 
 To avoid typing the password, set `F5_PASSWORD` for the current shell only
@@ -173,6 +179,30 @@ Columns: `policy,signature_id,signature_name,action,before,after,error`.
 `before` and `after` show the signature's fields, e.g. `enabled=true;block=false;alarm=true;performStaging=true`.
 The report is written even if the run is stopped early.
 
+### Timing
+
+Every run records how long each policy took. The time is split into four phases:
+
+| Phase | What it covers |
+|---|---|
+| `preflight` | Reading the blocking settings / signature sets (report-only checks) |
+| `signatures` | Finding and changing the signatures in the policy |
+| `backup` | Exporting and downloading the policy (`--backup-dir` only) |
+| `apply` | The apply-policy task, from start until COMPLETED, FAILURE or timeout |
+
+After each policy, a `[t]` line shows the split (hidden with `--quiet`). At the end, a
+`=== Timing ===` block shows the total run time, the total, average, and longest apply time, and
+the slowest policies.
+
+`--timing-report FILE.csv` writes one row per policy with the columns
+`policy,signatures,changed,preflight_s,signatures_s,backup_s,apply_s,total_s,apply_result`.
+`apply_result` is one of `applied`, `failed`, `timeout`, `not_started`, `not_applied` (`--no-apply`),
+`dry_run`, `no_change`, or `interrupted` (the run stopped during this policy). Like `--report`, it is
+written even if the run is stopped early.
+
+Times are measured on the workstation running the script, so they include network latency. The
+apply status is checked every 3 seconds, so `apply` times are rounded up to that interval.
+
 ## Sample output
 
 A dry run. The policy and signature names are examples only.
@@ -191,12 +221,21 @@ A dry run. The policy and signature names are examples only.
 [*] Policy: /Common/app1_policy  (enforcement: blocking)
     [=] 200000098 (Example signature B): already blocking
     [~] 200001475 (Example signature A): would set {'block': True, 'performStaging': False}
+    [t] 0.6s total: preflight 0.2s, signatures 0.4s, backup 0.0s, apply 0.0s (dry_run)
 
 [*] Policy: /Common/app2_policy  (enforcement: transparent)
     [i] NOTE: policy is in transparent mode, so signature blocking has no effect until it is set to blocking
     [i] NOTE: these signature sets are NOT set to Block in this policy, so their signatures will not block: Generic Detection Signatures. This script does not change them.
     [-] 200000098 (Example signature B): not in this policy's signature sets
     [~] 200001475 (Example signature A): would set {'block': True, 'performStaging': False}
+    [t] 0.7s total: preflight 0.3s, signatures 0.4s, backup 0.0s, apply 0.0s (dry_run)
+
+=== Timing ===
+  total run time : 1.3s for 2 policies
+  Slowest policies (top 2):
+    policy                  total     apply  changed  result
+    /Common/app2_policy      0.7s      0.0s        0  dry_run
+    /Common/app1_policy      0.6s      0.0s        0  dry_run
 
 === Summary ===
   changed     : 0
@@ -209,7 +248,10 @@ A dry run. The policy and signature names are examples only.
 ```
 
 Line markers: `[+]` changed, `[~]` would change, `[=]` already as wanted, `[-]` not in the policy,
-`[!]` warning or error, `[i]` information.
+`[!]` warning or error, `[i]` information, `[t]` timing.
+
+In a real run (not a dry run), the timing block also shows the apply-policy totals, for example
+`apply-policy   : 12 applies, 410.3s in total, average 34.2s, longest 96.0s`.
 
 ## Recommended rollout
 
@@ -245,6 +287,13 @@ Line markers: `[+]` changed, `[~]` would change, `[=]` already as wanted, `[-]` 
   `--include-parent` or change the parent policy.
 - **Control plane load.** Every apply-policy task uses control plane CPU. Run large changes in a
   maintenance window. Use `--no-apply` to change many policies and apply them later in a controlled way.
+- **Why a run can be slow.** Applying a policy is usually the slowest step. It takes longer for large
+  policies (many signatures, URLs, parameters) and on busy or smaller platforms. The script applies
+  one policy at a time on purpose, to keep the control plane load low. Use the `[t]` lines, the
+  `=== Timing ===` block, and `--timing-report` to see which policies and phases take the most
+  time. If a policy hits `--apply-timeout`, the apply may still be running on the BIG-IP; raise the
+  timeout and check the policy in the GUI. If you open a case about slow applies, attach the timing
+  CSV and say which BIG-IP version and platform you use.
 - **Partitions.** The account must be able to see and change policies in every partition involved.
   Policies the account cannot see are not processed.
 - **TLS.** Certificate checks are off by default because management certificates are often

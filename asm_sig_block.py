@@ -29,6 +29,7 @@ Usage examples:
 import argparse
 import contextlib
 import csv
+import dataclasses
 import getpass
 import json
 import os
@@ -507,21 +508,109 @@ def wait_for_task(
     return None
 
 
-def apply_policy(bigip: BigIP, policy_id: str, policy_name: str, timeout: float = 300) -> bool:
-    """Start an apply-policy task and wait for it. Return True if it completed."""
+APPLY_COMPLETED, APPLY_FAILURE, APPLY_TIMEOUT = "COMPLETED", "FAILURE", "TIMEOUT"
+
+
+def run_apply(bigip: BigIP, policy_id: str, policy_name: str, timeout: float = 300) -> str:
+    """Start an apply-policy task and wait for it. Return COMPLETED, FAILURE or TIMEOUT."""
     task = bigip.post(
         APPLY_PATH,
         {"policyReference": {"link": f"https://localhost{POLICIES_PATH}/{policy_id}"}},
     )
     result = wait_for_task(bigip, APPLY_PATH, task["id"], timeout)
     if result is None:
-        out.warn(f"    [!] Apply timed out for '{policy_name}'")
-        return False
+        out.warn(f"    [!] Apply timed out for '{policy_name}' (after {timeout:.0f}s)")
+        return APPLY_TIMEOUT
     if result.get("status") == "FAILURE":
         out.warn(f"    [!] Apply FAILED for '{policy_name}'")
-        return False
+        return APPLY_FAILURE
     out.info(f"    [+] Policy '{policy_name}' applied")
-    return True
+    return APPLY_COMPLETED
+
+
+def apply_policy(bigip: BigIP, policy_id: str, policy_name: str, timeout: float = 300) -> bool:
+    """Start an apply-policy task and wait for it. Return True if it completed."""
+    return run_apply(bigip, policy_id, policy_name, timeout) == APPLY_COMPLETED
+
+
+@dataclasses.dataclass
+class PolicyTiming:
+    """How long each phase of one policy took, in seconds (measured on this workstation).
+
+    apply_result is one of: applied, failed, timeout, not_started, not_applied (--no-apply),
+    dry_run, no_change, interrupted.
+    """
+
+    policy: str
+    signatures: int = 0
+    changed: int = 0
+    preflight_s: float = 0.0
+    signatures_s: float = 0.0
+    backup_s: float = 0.0
+    apply_s: float = 0.0
+    total_s: float = 0.0
+    apply_result: str = "interrupted"
+
+
+TIMING_COLUMNS = [f.name for f in dataclasses.fields(PolicyTiming)]
+APPLY_RESULTS = {
+    APPLY_COMPLETED: "applied",
+    APPLY_FAILURE: "failed",
+    APPLY_TIMEOUT: "timeout",
+}
+
+
+def write_timing_report(path: str, timings: List[PolicyTiming]) -> None:
+    """Write one CSV row per policy with the time spent in each phase."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=TIMING_COLUMNS)
+        writer.writeheader()
+        for t in timings:
+            row = dataclasses.asdict(t)
+            for k, v in row.items():
+                if k.endswith("_s"):
+                    row[k] = f"{v:.1f}"
+            writer.writerow(row)
+
+
+def format_timing(t: PolicyTiming) -> str:
+    """One console line with the phase split of a policy."""
+    return (
+        f"    [t] {t.total_s:.1f}s total: preflight {t.preflight_s:.1f}s, "
+        f"signatures {t.signatures_s:.1f}s, backup {t.backup_s:.1f}s, "
+        f"apply {t.apply_s:.1f}s ({t.apply_result})"
+    )
+
+
+def print_timing(timings: List[PolicyTiming], top_n: int, run_seconds: float) -> None:
+    """Print the run time, apply-time totals and the slowest policies."""
+    print("=== Timing ===")
+    print(f"  total run time : {run_seconds:.1f}s for {len(timings)} policies")
+    applied = [t for t in timings if t.apply_result in APPLY_RESULTS.values()]
+    if applied:
+        apply_total = sum(t.apply_s for t in applied)
+        print(
+            f"  apply-policy   : {len(applied)} applies, {apply_total:.1f}s in total, "
+            f"average {apply_total / len(applied):.1f}s, "
+            f"longest {max(t.apply_s for t in applied):.1f}s"
+        )
+    if top_n > 0 and timings:
+        slowest = sorted(timings, key=lambda t: t.total_s, reverse=True)[:top_n]
+        width = min(max(len(t.policy) for t in slowest), 60)
+        print(f"  Slowest policies (top {len(slowest)}):")
+        print(f"    {'policy':{width}}  {'total':>8}  {'apply':>8}  {'changed':>7}  result")
+        for t in slowest:
+            print(
+                f"    {t.policy:{width}}  {t.total_s:>7.1f}s  {t.apply_s:>7.1f}s  "
+                f"{t.changed:>7}  {t.apply_result}"
+            )
+    timed_out = sum(1 for t in timings if t.apply_result == "timeout")
+    if timed_out:
+        print(
+            f"  [!] {timed_out} policies hit --apply-timeout; the apply may still be running "
+            "on the BIG-IP. Consider a larger --apply-timeout."
+        )
+    print()
 
 
 def backup_filename(policy_name: str) -> str:
@@ -586,6 +675,8 @@ class Runner:
         self._backed_up: Dict[str, str] = {}
         self._backup_failed: Dict[str, str] = {}
         self._index: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.timings: List[PolicyTiming] = []
+        self._backup_s = 0.0
 
     def find(self, pid: str, sid: str) -> Optional[Dict[str, Any]]:
         """Find a signature in a policy, switching to the reference-link fallback if needed."""
@@ -680,6 +771,7 @@ class Runner:
             return
         if pid in self._backup_failed:
             raise BackupError(f"backup failed, policy not changed ({self._backup_failed[pid]})")
+        start = time.monotonic()
         try:
             path = export_policy(
                 self.bigip, pid, self.policy, self.args.backup_dir, self.args.apply_timeout
@@ -689,6 +781,8 @@ class Runner:
         except (BigIPError, ConnectError, BackupError, KeyError, OSError) as e:
             self._backup_failed[pid] = str(e)
             raise BackupError(f"backup failed, policy not changed ({e})") from e
+        finally:
+            self._backup_s += time.monotonic() - start
         self._backed_up[pid] = path
         out.info(f"    [*] Policy exported to {path}")
 
@@ -738,6 +832,20 @@ class Runner:
         return True
 
     def process_policy(self, pol: Dict[str, Any]) -> None:
+        """Process one policy and record how long each phase took (also if it stops early)."""
+        timing = PolicyTiming(policy=pol["fullPath"], signatures=len(self.sig_ids))
+        self._backup_s = 0.0
+        start = time.monotonic()
+        try:
+            self._process_policy(pol, timing)
+        finally:
+            timing.backup_s = self._backup_s
+            timing.total_s = time.monotonic() - start
+            self.timings.append(timing)
+        out.info(format_timing(timing))
+        out.info()
+
+    def _process_policy(self, pol: Dict[str, Any], timing: PolicyTiming) -> None:
         pid, pname = pol["id"], pol["fullPath"]
         self.policy = pname
         self.parent = parent_name(pol)
@@ -748,13 +856,17 @@ class Runner:
                 "so signature blocking has no effect until it is set to blocking"
             )
 
+        phase = time.monotonic()
         self.preflight(pid)
+        timing.preflight_s = time.monotonic() - phase
 
+        phase = time.monotonic()
         changed = False
         for sid in self.sig_ids:
             try:
                 if self.process_signature(pid, sid):
                     changed = True
+                    timing.changed += 1
             except AuthError:
                 raise
             except (
@@ -768,19 +880,28 @@ class Runner:
                 out.warn(f"    [!] {self.label(sid)}: error in policy {pname}: {e}")
                 self.summary["errors"] += 1
                 self.record(sid, "error", error=str(e))
+        timing.signatures_s = max(time.monotonic() - phase - self._backup_s, 0.0)
 
-        if changed and not self.args.no_apply:
-            try:
-                ok = apply_policy(self.bigip, pid, pname, self.args.apply_timeout)
-            except AuthError:
-                raise
-            except (BigIPError, ConnectError, KeyError) as e:
-                out.warn(f"    [!] Apply of policy {pname} could not be started: {e}")
-                ok = False
-            if not ok:
-                self.summary["errors"] += 1
-                self.record("", "error", error="apply-policy failed or timed out")
-        out.info()
+        if not changed:
+            timing.apply_result = "dry_run" if self.args.dry_run else "no_change"
+            return
+        if self.args.no_apply:
+            timing.apply_result = "not_applied"
+            return
+        phase = time.monotonic()
+        try:
+            status = run_apply(self.bigip, pid, pname, self.args.apply_timeout)
+            timing.apply_result = APPLY_RESULTS[status]
+        except AuthError:
+            raise
+        except (BigIPError, ConnectError, KeyError) as e:
+            out.warn(f"    [!] Apply of policy {pname} could not be started: {e}")
+            timing.apply_result = "not_started"
+        finally:
+            timing.apply_s = time.monotonic() - phase
+        if timing.apply_result != "applied":
+            self.summary["errors"] += 1
+            self.record("", "error", error="apply-policy failed or timed out")
 
     def run(self, policies: List[Dict[str, Any]]) -> Dict[str, int]:
         for pol in policies:
@@ -851,6 +972,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export each policy (XML) into DIR before changing it. "
         "A policy whose export fails is not changed",
     )
+    ap.add_argument(
+        "--timing-report",
+        metavar="FILE.csv",
+        help="Write one CSV row per policy with the time spent in each phase "
+        "(preflight, signatures, backup, apply)",
+    )
+    ap.add_argument(
+        "--slowest",
+        type=int,
+        default=10,
+        metavar="N",
+        help="How many of the slowest policies to list at the end (default: 10, 0 = none)",
+    )
     ap.add_argument("--no-apply", action="store_true", help="Modify but don't apply policies")
     ap.add_argument(
         "--apply-timeout",
@@ -884,12 +1018,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.apply_timeout <= 0:
         out.error("[!] --apply-timeout must be more than 0")
         return EXIT_USAGE
+    if args.slowest < 0:
+        out.error("[!] --slowest must be 0 or more")
+        return EXIT_USAGE
     sig_ids = parse_sig_ids(args.sigs, args.sig_file)
     if not sig_ids:
         out.error("[!] No signature IDs supplied (use --sigs and/or --sig-file)")
         return EXIT_USAGE
 
     if args.report and not report_writable(args.report):
+        return EXIT_USAGE
+    if args.timing_report and not report_writable(args.timing_report):
         return EXIT_USAGE
     if args.backup_dir and not backup_dir_ready(args.backup_dir):
         return EXIT_USAGE
@@ -972,6 +1111,7 @@ def run(bigip: BigIP, args: argparse.Namespace, password: str, sig_ids: List[str
     out.info(f"[*] {len(policies)} policies, {len(sigs)} signatures to process\n")
 
     runner = Runner(bigip, args, sigs)
+    run_start = time.monotonic()
     for sid in sig_ids:
         if sid not in sigs:
             runner.summary["skipped"] += 1
@@ -988,6 +1128,10 @@ def run(bigip: BigIP, args: argparse.Namespace, password: str, sig_ids: List[str
         if args.report:
             write_report(args.report, runner.rows)
             out.info(f"[*] Report written to {args.report}")
+        if args.timing_report:
+            write_timing_report(args.timing_report, runner.timings)
+            out.info(f"[*] Timing report written to {args.timing_report}")
+    print_timing(runner.timings, args.slowest, time.monotonic() - run_start)
     print_summary(summary, args.dry_run)
     return EXIT_ERRORS if summary["errors"] or summary["skipped"] else EXIT_OK
 
