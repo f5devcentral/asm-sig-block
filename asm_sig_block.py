@@ -882,8 +882,13 @@ class Runner:
         pid, pname = pol["id"], pol["fullPath"]
         self.policy = pname
         self.parent = parent_name(pol)
-        out.info(f"[*] Policy: {pname}  (enforcement: {pol.get('enforcementMode')})")
-        if pol.get("enforcementMode") != "blocking":
+        mode = pol.get("enforcementMode")
+        if pol.get("type") == "parent" or mode is None:
+            # Parent policies have no enforcement mode (17.5.1): each child sets its own
+            out.info(f"[*] Policy: {pname}  (parent policy, enforcement is set in each child)")
+        else:
+            out.info(f"[*] Policy: {pname}  (enforcement: {mode})")
+        if mode is not None and mode != "blocking":
             out.warn(
                 f"    [i] NOTE: policy is in {pol.get('enforcementMode')} mode, "
                 "so signature blocking has no effect until it is set to blocking"
