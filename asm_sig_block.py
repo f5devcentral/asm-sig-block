@@ -35,7 +35,7 @@ import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import requests
 import urllib3
@@ -212,7 +212,7 @@ class BigIP:
     def request(self, method: str, path: str, **kwargs: Any) -> Dict[str, Any]:
         """Send a request and return the JSON body. Raise BigIPError/AuthError on HTTP errors."""
         r = self._send(method, path, retry=(method == "GET"), **kwargs)
-        if r.status_code == 401:
+        if r.status_code == 401 and not is_inherited_refusal(r.text):
             raise AuthError(method, path, r.status_code, r.text)
         if not r.ok:
             raise BigIPError(method, path, r.status_code, r.text)
@@ -481,13 +481,41 @@ def signature_set_members(bigip: BigIP, set_id: str) -> Optional[Set[str]]:
     return {str(r["signatureId"]) for r in refs if r.get("signatureId") is not None}
 
 
-def is_inheritance_error(err: BigIPError) -> bool:
-    """Return True if a PATCH error looks like "this setting is inherited from the parent".
+INHERITED_REFUSAL = "inherited values may not be changed"
 
-    TODO(verify-on-bigip): capture the exact status code and message returned when patching an
-    inherited signature on a child policy, and tighten this check.
+
+def is_inherited_refusal(text: str) -> bool:
+    """Return True if an error body is the BIG-IP's "inherited values" refusal.
+
+    17.5.1 answers a PATCH of an inherited field with HTTP 401 and "Could not update the Policy
+    Attack Signature '<name>'.  Inherited values may not be changed." That 401 is not a login
+    failure, so it must not end the run.
     """
+    return INHERITED_REFUSAL in _error_message(text).lower()
+
+
+def is_inheritance_error(err: BigIPError) -> bool:
+    """Return True if a PATCH error says the setting is inherited from the parent policy.
+
+    TODO(verify-on-bigip): status code and message on 15.1/16.1 (17.5.1: HTTP 401, see
+    is_inherited_refusal()).
+    """
+    if err.status == 401:
+        return is_inherited_refusal(err.text)
     return err.status in (400, 403, 409) and "inherit" in err.text.lower()
+
+
+# Fields a child policy can change on a signature it inherits from its parent. 17.5.1 accepts a
+# performStaging PATCH on an isInherited signature but refuses block (HTTP 401, see above).
+# TODO(verify-on-bigip): enabled/alarm on inherited signatures, and 15.1/16.1 behaviour.
+CHILD_FIELDS = ("performStaging",)
+
+
+def split_inherited(diff: Dict[str, bool]) -> Tuple[Dict[str, bool], Dict[str, bool]]:
+    """Split a diff on an inherited signature into (child-settable, parent-only) fields."""
+    own = {k: v for k, v in diff.items() if k in CHILD_FIELDS}
+    parent = {k: v for k, v in diff.items() if k not in CHILD_FIELDS}
+    return own, parent
 
 
 def parent_name(pol: Dict[str, Any]) -> Optional[str]:
@@ -881,15 +909,18 @@ class Runner:
         name = self.sigs.get(sid, {}).get("name")
         return f"{sid} ({name})" if name else sid
 
-    def report_inherited(self, sid: str, ps: Dict[str, Any], detail: str = "") -> None:
-        """Count a signature that must be changed in the parent policy as an error."""
+    def report_inherited(
+        self, sid: str, ps: Dict[str, Any], fields: Dict[str, bool], detail: str = ""
+    ) -> None:
+        """Count fields that can only be changed in the parent policy as an error."""
         parent = self.parent or "its parent policy"
+        names = ", ".join(fields)
         out.warn(
-            f"    [!] {self.label(sid)}: setting is inherited from {parent}; "
-            "use --include-parent or change the parent policy"
+            f"    [!] {self.label(sid)}: {names} inherited from {parent}; "
+            "change it in the parent policy (or use --include-parent)"
         )
         self.summary["errors"] += 1
-        self.record(sid, "error", ps, error=f"inherited from {parent}{detail}")
+        self.record(sid, "error", ps, error=f"{names} inherited from {parent}{detail}")
 
     def process_signature(self, pid: str, sid: str) -> bool:
         """Bring one signature in one policy to the desired state. Return True if patched."""
@@ -909,9 +940,12 @@ class Runner:
 
         if ps.get("isInherited") is True:
             # The child takes this signature from its parent (17.5.1 marks it with
-            # isInherited); a PATCH here would be rejected, so don't send one.
-            self.report_inherited(sid, ps)
-            return False
+            # isInherited). The child can still change staging, but not block/enabled/alarm.
+            diff, parent_only = split_inherited(diff)
+            if parent_only:
+                self.report_inherited(sid, ps, parent_only)
+            if not diff:
+                return False
 
         if self.args.dry_run:
             out.info(f"    [~] {self.label(sid)}: would set {diff}")
@@ -925,7 +959,7 @@ class Runner:
         except BigIPError as e:
             if not is_inheritance_error(e):
                 raise
-            self.report_inherited(sid, ps, f": {e}")
+            self.report_inherited(sid, ps, diff, f": {e}")
             return False
         out.info(f"    [+] {self.label(sid)}: updated {diff}")
         self.summary["changed"] += 1
