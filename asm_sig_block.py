@@ -471,9 +471,21 @@ def desired_state(keep_staging: bool) -> Dict[str, bool]:
     return desired
 
 
+OPTIONAL_FIELDS = ("performStaging",)
+
+
 def compute_diff(policy_sig: Dict[str, Any], desired: Dict[str, bool]) -> Dict[str, bool]:
-    """Return only the fields whose current value differs from the desired value."""
-    return {k: v for k, v in desired.items() if policy_sig.get(k) != v}
+    """Return only the fields whose current value differs from the desired value.
+
+    A field in OPTIONAL_FIELDS that the BIG-IP did not return is left alone: parent policies
+    have no performStaging on their signatures (confirmed on 17.5.1), because staging is set in
+    each child policy.
+    """
+    return {
+        k: v
+        for k, v in desired.items()
+        if not (k in OPTIONAL_FIELDS and k not in policy_sig) and policy_sig.get(k) != v
+    }
 
 
 REPORT_COLUMNS = ["policy", "signature_id", "signature_name", "action", "before", "after", "error"]
