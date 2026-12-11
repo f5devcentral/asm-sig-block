@@ -283,8 +283,11 @@ In a real run (not a dry run), the timing block also shows the apply-policy tota
 - **Staging is turned off by default.** Staged signatures never block. Use `--keep-staging` to leave
   staging as it is.
 - **Parent and child policies.** A child policy may inherit signature settings from its parent. A
-  change to such a signature in the child is rejected; the script reports it and you can use
-  `--include-parent` or change the parent policy.
+  change to such a signature in the child is rejected. When the BIG-IP marks the signature as
+  inherited, the script reports it as an error without trying the change (a dry run shows it too).
+  Change it in the parent policy, or use `--include-parent`. Inherited signatures that already
+  block are reported as `already`. Parent policy signatures have no staging setting (staging is set
+  in each child), so the script leaves staging alone there.
 - **Control plane load.** Every apply-policy task uses control plane CPU. Run large changes in a
   maintenance window. Use `--no-apply` to change many policies and apply them later in a controlled way.
 - **Why a run can be slow.** Applying a policy is usually the slowest step. It takes longer for large

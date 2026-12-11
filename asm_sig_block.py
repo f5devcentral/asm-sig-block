@@ -349,7 +349,7 @@ def lookup_signatures(bigip: BigIP, sig_ids: List[str]) -> Dict[str, Dict[str, s
     return found
 
 
-POLICY_SIG_SELECT = "id,enabled,block,alarm,learn,performStaging,signatureReference"
+POLICY_SIG_SELECT = "id,enabled,block,alarm,learn,performStaging,isInherited,signatureReference"
 
 
 def reference_id(policy_sig: Dict[str, Any]) -> Optional[str]:
@@ -813,6 +813,16 @@ class Runner:
         name = self.sigs.get(sid, {}).get("name")
         return f"{sid} ({name})" if name else sid
 
+    def report_inherited(self, sid: str, ps: Dict[str, Any], detail: str = "") -> None:
+        """Count a signature that must be changed in the parent policy as an error."""
+        parent = self.parent or "its parent policy"
+        out.warn(
+            f"    [!] {self.label(sid)}: setting is inherited from {parent}; "
+            "use --include-parent or change the parent policy"
+        )
+        self.summary["errors"] += 1
+        self.record(sid, "error", ps, error=f"inherited from {parent}{detail}")
+
     def process_signature(self, pid: str, sid: str) -> bool:
         """Bring one signature in one policy to the desired state. Return True if patched."""
         ps = self.find(pid, sid)
@@ -829,6 +839,12 @@ class Runner:
             self.record(sid, "already", ps, ps)
             return False
 
+        if ps.get("isInherited") is True:
+            # The child takes this signature from its parent (17.5.1 marks it with
+            # isInherited); a PATCH here would be rejected, so don't send one.
+            self.report_inherited(sid, ps)
+            return False
+
         if self.args.dry_run:
             out.info(f"    [~] {self.label(sid)}: would set {diff}")
             self.summary["would_change"] += 1
@@ -841,13 +857,7 @@ class Runner:
         except BigIPError as e:
             if not is_inheritance_error(e):
                 raise
-            parent = self.parent or "its parent policy"
-            out.warn(
-                f"    [!] {self.label(sid)}: setting is inherited from {parent}; "
-                "use --include-parent or change the parent policy"
-            )
-            self.summary["errors"] += 1
-            self.record(sid, "error", ps, error=f"inherited from {parent}: {e}")
+            self.report_inherited(sid, ps, f": {e}")
             return False
         out.info(f"    [+] {self.label(sid)}: updated {diff}")
         self.summary["changed"] += 1
