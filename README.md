@@ -225,7 +225,7 @@ A dry run. The policy and signature names are examples only.
 
 [*] Policy: /Common/app2_policy  (enforcement: transparent)
     [i] NOTE: policy is in transparent mode, so signature blocking has no effect until it is set to blocking
-    [i] NOTE: these signature sets are NOT set to Block in this policy, so their signatures will not block: Generic Detection Signatures. This script does not change them.
+    [i] NOTE: signature set Example Staged Set is NOT set to Block in this policy and contains 200001475, so these may not block here. This script does not change it.
     [-] 200000098 (Example signature B): not in this policy's signature sets
     [~] 200001475 (Example signature A): would set {'block': True, 'performStaging': False}
     [t] 0.7s total: preflight 0.3s, signatures 0.4s, backup 0.0s, apply 0.0s (dry_run)
@@ -278,7 +278,9 @@ In a real run (not a dry run), the timing block also shows the apply-policy tota
 - **Attack signatures must have Block turned on** in the policy's blocking settings, or
   signatures only alarm. On older versions this is the Block flag of the "Attack signature detected"
   violation. On 21.1 it is set per signature set (the REST API returns no Block flag on the
-  violation), and the script lists any signature set that is not set to Block. Clearing Block on a
+  violation). The script then names each signature set that is not set to Block and contains one
+  of your signatures. If the BIG-IP does not list a set's signatures, the script names the set and
+  asks you to check it. Clearing Block on a
   signature set also clears it on that set's signatures. The script warns but does not change these.
 - **Staging is turned off by default.** Staged signatures never block. Use `--keep-staging` to leave
   staging as it is.

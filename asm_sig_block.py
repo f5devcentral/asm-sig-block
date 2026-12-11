@@ -35,13 +35,14 @@ import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Union
 
 import requests
 import urllib3
 
 POLICIES_PATH = "/mgmt/tm/asm/policies"
 SIGNATURES_PATH = "/mgmt/tm/asm/signatures"
+SIGNATURE_SETS_PATH = "/mgmt/tm/asm/signature-sets"
 APPLY_PATH = "/mgmt/tm/asm/tasks/apply-policy"
 EXPORT_PATH = "/mgmt/tm/asm/tasks/export-policy"
 DOWNLOAD_PATH = "/mgmt/tm/asm/file-transfer/downloads"
@@ -358,11 +359,7 @@ def reference_id(policy_sig: Dict[str, Any]) -> Optional[str]:
     The link looks like https://localhost/mgmt/tm/asm/signatures/<id>?ver=<version>.
     TODO(verify-on-bigip): link format on 15.1, 16.1 and 17.x.
     """
-    link = (policy_sig.get("signatureReference") or {}).get("link") or ""
-    path = link.split("?", 1)[0].rstrip("/")
-    if "/signatures/" not in path:
-        return None
-    return path.rsplit("/", 1)[-1] or None
+    return link_id((policy_sig.get("signatureReference") or {}).get("link"), "signatures")
 
 
 def find_policy_signature(
@@ -430,22 +427,58 @@ def attack_sig_violation_blocks(bigip: BigIP, policy_id: str) -> Union[bool, str
     return None
 
 
-def signature_sets_not_blocking(bigip: BigIP, policy_id: str) -> Optional[List[str]]:
-    """Report-only: names of the policy's signature sets whose block flag is not true.
+def link_id(link: Optional[str], collection: str) -> Optional[str]:
+    """Return the object ID from a link like https://localhost/.../<collection>/<id>?ver=..."""
+    path = (link or "").split("?", 1)[0].rstrip("/")
+    if f"/{collection}/" not in path:
+        return None
+    return path.rsplit("/", 1)[-1] or None
 
-    Returns None if no signature set with a block flag was returned. Nothing is changed.
-    TODO(verify-on-bigip): signature-sets block/alarm fields on 15.1/16.1/17.x (confirmed on
-    21.1.0.2).
+
+def policy_sets_not_blocking(bigip: BigIP, policy_id: str) -> Optional[List[Dict[str, str]]]:
+    """Report-only: the policy's signature sets whose block flag is not true.
+
+    Returns [{"name": ..., "id": <global set ID or "">}], or None if no signature set with a
+    block flag was returned. Nothing is changed.
+    TODO(verify-on-bigip): signature-sets block/alarm fields on 15.1/16.1 (confirmed on 17.5.1
+    and 21.1.0.2).
     """
     items = bigip.get_all(f"{POLICIES_PATH}/{policy_id}/signature-sets")
     with_flag = [i for i in items if isinstance(i.get("block"), bool)]
     if not with_flag:
         return None
-    return [
-        str((i.get("signatureSetReference") or {}).get("name") or i.get("id"))
-        for i in with_flag
-        if not i["block"]
-    ]
+    result = []
+    for i in with_flag:
+        if i["block"]:
+            continue
+        ref = i.get("signatureSetReference") or {}
+        result.append(
+            {
+                "name": str(ref.get("name") or i.get("id")),
+                "id": link_id(ref.get("link"), "signature-sets") or "",
+            }
+        )
+    return result
+
+
+def signature_sets_not_blocking(bigip: BigIP, policy_id: str) -> Optional[List[str]]:
+    """Report-only: names of the policy's signature sets whose block flag is not true."""
+    sets = policy_sets_not_blocking(bigip, policy_id)
+    return None if sets is None else [s["name"] for s in sets]
+
+
+def signature_set_members(bigip: BigIP, set_id: str) -> Optional[Set[str]]:
+    """Return the signature IDs in a global signature set, or None if the BIG-IP doesn't list them.
+
+    On 17.5.1 both manual and filter-based sets return signatureReferences (each with
+    signatureId); "All Signatures" lists about 10,000, so callers should cache the result.
+    TODO(verify-on-bigip): signatureReferences on signature sets on 15.1/16.1.
+    """
+    data = bigip.get(f"{SIGNATURE_SETS_PATH}/{set_id}", params={"$select": "signatureReferences"})
+    refs = data.get("signatureReferences")
+    if not isinstance(refs, list):
+        return None
+    return {str(r["signatureId"]) for r in refs if r.get("signatureId") is not None}
 
 
 def is_inheritance_error(err: BigIPError) -> bool:
@@ -699,6 +732,7 @@ class Runner:
         self._backup_failed: Dict[str, str] = {}
         self._index: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.timings: List[PolicyTiming] = []
+        self._set_members: Dict[str, Optional[Set[str]]] = {}
         self._backup_s = 0.0
 
     def find(self, pid: str, sid: str) -> Optional[Dict[str, Any]]:
@@ -744,9 +778,13 @@ class Runner:
             out.debug("'Attack signature detected' violation is set to Block")
 
     def preflight_signature_sets(self, pid: str) -> None:
-        """Fallback when the violation entry has no block flag: check the signature sets."""
+        """Fallback when the violation entry has no block flag: check the signature sets.
+
+        Only sets that contain a requested signature are reported. Sets whose members the
+        BIG-IP does not list are reported in general, because they might contain one.
+        """
         try:
-            not_blocking = signature_sets_not_blocking(self.bigip, pid)
+            not_blocking = policy_sets_not_blocking(self.bigip, pid)
         except AuthError:
             raise
         except (BigIPError, ConnectError) as e:
@@ -757,14 +795,44 @@ class Runner:
                 "    [i] Could not confirm the 'Attack signature detected' Block flag "
                 "(the BIG-IP did not return it). Check it in the GUI."
             )
-        elif not_blocking:
+            return
+        unknown = []
+        for sig_set in not_blocking:
+            members = self.set_members(sig_set["id"])
+            if members is None:
+                unknown.append(sig_set["name"])
+                continue
+            hits = [sid for sid in self.sig_ids if sid in members]
+            if hits:
+                out.warn(
+                    f"    [i] NOTE: signature set {sig_set['name']} is NOT set to Block in this "
+                    f"policy and contains {', '.join(hits)}, so these may not block here. "
+                    "This script does not change it."
+                )
+            else:
+                out.debug(f"Signature set {sig_set['name']} is not set to Block (no requested IDs)")
+        if unknown:
             out.warn(
-                "    [i] NOTE: these signature sets are NOT set to Block in this policy, so their "
-                f"signatures will not block: {', '.join(not_blocking)}. This script does not "
-                "change them."
+                "    [i] NOTE: these signature sets are NOT set to Block in this policy: "
+                f"{', '.join(unknown)}. Their signatures will not block; check whether your "
+                "signatures are in them. This script does not change them."
             )
-        else:
+        if not not_blocking:
             out.debug("All signature sets in the policy are set to Block")
+
+    def set_members(self, set_id: str) -> Optional[Set[str]]:
+        """Signature IDs in a global signature set (read once per run), or None if unknown."""
+        if not set_id:
+            return None
+        if set_id not in self._set_members:
+            try:
+                self._set_members[set_id] = signature_set_members(self.bigip, set_id)
+            except AuthError:
+                raise
+            except (BigIPError, ConnectError) as e:
+                out.debug(f"Could not read signature set {set_id}: {e}")
+                self._set_members[set_id] = None
+        return self._set_members[set_id]
 
     def record(
         self,
