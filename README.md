@@ -304,6 +304,13 @@ In a real run (not a dry run), the timing block also shows the apply-policy tota
   time. If a policy hits `--apply-timeout`, the apply may still be running on the BIG-IP; raise the
   timeout and check the policy in the GUI. If you open a case about slow applies, attach the timing
   CSV and say which BIG-IP version and platform you use.
+- **Uneven apply times on BIG-IP 17.x.** If most applies take seconds but some take a minute or
+  more, see [K000149262: BIG-IP 17.x Advanced WAF change in behavior - update configuration to bd](https://my.f5.com/manage/s/article/K000149262).
+  On 17.x, ASM's internal worker processes can reach a memory limit and restart, and a pending apply
+  waits for that. Signs of it are `Saving remaining async calls` lines in
+  `/var/log/ts/asm_config_server.log`. The article describes a workaround. It changes an ASM setting
+  and restarts ASM processes, so follow the article, do not run it while applies are in progress,
+  and test it in a lab first. This script does not change it.
 - **Partitions.** The account must be able to see and change policies in every partition involved.
   Policies the account cannot see are not processed.
 - **TLS.** Certificate checks are off by default because management certificates are often
