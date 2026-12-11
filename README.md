@@ -273,6 +273,10 @@ In a real run (not a dry run), the timing block also shows the apply-policy tota
 
 - **The signature must already be in the policy's signature sets.** If it is not, the script reports
   it as `missing` and does not add it. Change the policy's signature sets if needed.
+- **User-defined signatures** are supported. Use their numeric signature ID like any other. A
+  user-defined signature is only in a policy if one of the policy's signature sets includes it (for
+  example, a manual set that lists it), and it exists only on the BIG-IP where it was created or
+  imported. Elsewhere it is reported as not found and skipped.
 - **Transparent policies do not block.** Blocking settings have no effect until the policy's
   enforcement mode is Blocking. The script warns but does not change it.
 - **Attack signatures must have Block turned on** in the policy's blocking settings, or
