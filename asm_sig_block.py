@@ -249,8 +249,10 @@ class BigIP:
     def download(self, path: str, dest: str, chunk: int = DOWNLOAD_CHUNK) -> int:
         """Download a file in chunks using the Content-Range header. Return the byte count.
 
-        TODO(verify-on-bigip): Content-Range request/response format of
-        /mgmt/tm/asm/file-transfer/downloads on each version.
+        Stops at the reported total size, or, when no usable total is reported, at the first
+        chunk shorter than requested. 17.5.1 always answers "Content-Range: <start>-<end>/0"
+        (total 0), so a total of 0 must not be taken as "file complete".
+        TODO(verify-on-bigip): Content-Range response format on 15.1/16.1.
         """
         written = 0
         with open(dest, "wb") as f:
@@ -265,7 +267,9 @@ class BigIP:
                 f.write(r.content)
                 written += len(r.content)
                 total = _range_total(r.headers.get("Content-Range"))
-                if not r.content or total is None or written >= total:
+                if not r.content or len(r.content) < chunk:
+                    return written
+                if total and written >= total:
                     return written
 
     def patch(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -728,7 +732,17 @@ def export_policy(
     size = bigip.download(f"{DOWNLOAD_PATH}/{filename}", dest)
     if size == 0:
         raise BackupError("exported file is empty")
+    if not export_complete(dest):
+        raise BackupError(f"exported file is incomplete ({size} bytes, no closing </policy>)")
     return dest
+
+
+def export_complete(path: str) -> bool:
+    """Return True if an exported policy XML file ends with its closing </policy> tag."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(f.tell() - 256, 0))
+        return b"</policy>" in f.read()
 
 
 class Runner:
