@@ -20,4 +20,14 @@ backups/
 
 # Local
 .env
+.env.*
+.claude/
 .DS_Store
+
+# Keys and credentials
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+credentials*
